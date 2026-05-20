@@ -22,6 +22,7 @@ This guide walks through every step required to add a brand-new skill to the Dic
 8. [Appendix A: Sentence Syntax Reference](#appendix-a-sentence-syntax-reference)
 9. [Appendix B: InteractionPlan Options](#appendix-b-interactionplan-options)
 10. [Appendix C: Permissions](#appendix-c-permissions)
+11. [Appendix D: Discovering & Sending Intents to External Apps](#appendix-d-discovering--sending-intents-to-external-apps)
 
 ---
 
@@ -500,3 +501,307 @@ The `SkillEvaluator` will automatically request these permissions when the skill
 - [ ] `app/src/main/kotlin/.../skills/todo/TodoCollectNoteSkill.kt` — Follow-up skill (if multi-turn)
 - [ ] `app/src/main/kotlin/.../eval/SkillHandler.kt` — Register in `allSkillInfoList`
 - [ ] `app/src/main/res/values/strings.xml` — Add string resources
+
+---
+
+## Appendix D: Discovering & Sending Intents to External Apps
+
+A very common pattern for a Dicio skill is: the user says something, Dicio collects any needed data, and then **fires an Android `Intent`** to hand the work off to another app. Three of Dicio's built-in skills already do this:
+
+| Skill | Intent Used | File |
+|---|---|---|
+| **Navigation** | `ACTION_VIEW` with a `geo:` URI | `NavigationSkill.kt` |
+| **Telephone** | `ACTION_CALL` with a `tel:` URI | `TelephoneSkill.kt` |
+| **Open** | `ACTION_MAIN` + `CATEGORY_LAUNCHER` via `getLaunchIntentForPackage()` | `OpenSkill.kt` |
+
+This appendix covers (1) how to discover what intents a target app supports, and (2) how to fire them correctly from a Dicio skill.
+
+---
+
+### D.1 — How to Discover an App's Intents
+
+Android apps expose intents via `<intent-filter>` declarations in their `AndroidManifest.xml`. There are several ways to find them.
+
+#### Method 1: Read the App's Official Documentation / Developer Docs
+
+The best starting point. Many apps document their supported intents:
+
+- **Google Maps / Waze**: [Google Maps Intents documentation](https://developers.google.com/maps/documentation/android-sdk/intents)
+- **Standard Android intents**: [Common Intents guide](https://developer.android.com/guide/components/intents-common)
+- **Microsoft To Do / Todoist / TickTick**: Check their developer/API docs or GitHub repos.
+
+> **Tip:** Even when an app doesn't have formal docs, check their GitHub issues — developers often explain supported intents in issue replies.
+
+#### Method 2: Use `adb` to Dump the Manifest
+
+If the app is installed on a device/emulator, you can extract its manifest:
+
+```bash
+# Find the package name
+adb shell pm list packages | grep -i "todo\|microsoft"
+
+# Dump the full manifest
+adb shell pm dump com.microsoft.todos | grep -A 20 "intent-filter"
+
+# Or dump just the resolved activities for a specific action
+adb shell pm query-activities --brief -a android.intent.action.INSERT
+```
+
+This shows you every `<intent-filter>` the app declares — actions, categories, data URIs, and MIME types.
+
+#### Method 3: Use `PackageManager` at Runtime
+
+You can query the device programmatically from within your skill (or a scratch activity) to find out what responds to a given intent:
+
+```kotlin
+// Find all apps that handle a specific action
+val intent = Intent("com.microsoft.todos.ADD_TASK")
+val resolveInfos = ctx.android.packageManager
+    .queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+
+for (info in resolveInfos) {
+    Log.d("IntentDiscovery",
+        "${info.activityInfo.packageName} / ${info.activityInfo.name}")
+}
+```
+
+This is exactly the technique the **Open** skill uses to find launchable apps.
+
+#### Method 4: Inspect the APK Directly
+
+If you have the APK file, you can decompile and read the manifest:
+
+```bash
+# Using apktool
+apktool d com.microsoft.todos.apk -o todos_decompiled
+cat todos_decompiled/AndroidManifest.xml | grep -B5 -A10 "intent-filter"
+
+# Using aapt2 (part of Android SDK build-tools)
+aapt2 dump xmltree com.microsoft.todos.apk --file AndroidManifest.xml
+```
+
+#### Method 5: Use a Manifest Viewer App
+
+Install an app like **"App Manager"** (F-Droid) or **"Manifest Viewer"** on your device. These let you browse any installed app's manifest graphically, including all exported activities and their intent filters.
+
+#### Method 6: Try Standard/Generic Intents First
+
+Before looking for app-specific intents, check if a **standard Android intent** does the job. These work across many apps:
+
+| Goal | Standard Intent | Data/Extras |
+|---|---|---|
+| Open a URL | `ACTION_VIEW` | `data = Uri.parse(url)` |
+| Navigate to a location | `ACTION_VIEW` | `data = Uri.parse("geo:0,0?q=address")` |
+| Send an email | `ACTION_SENDTO` | `data = Uri.parse("mailto:...")` |
+| Make a phone call | `ACTION_CALL` | `data = Uri.parse("tel:...")` |
+| Share text | `ACTION_SEND` | `putExtra(EXTRA_TEXT, "...")`, `type = "text/plain"` |
+| Create a calendar event | `ACTION_INSERT` | `type = "vnd.android.cursor.dir/event"`, extras for title/begin/end |
+| Create a note/task | `ACTION_INSERT` | `type = "vnd.android.cursor.dir/task"` (not universally supported) |
+| Open settings | `ACTION_APPLICATION_DETAILS_SETTINGS` | `data = Uri.parse("package:com.example.app")` |
+
+> **The Navigation skill** in Dicio is a great example: it uses the generic `ACTION_VIEW` with a `geo:` URI, which works with Google Maps, OsmAnd, Waze, or any map app the user has installed.
+
+---
+
+### D.2 — How to Send an Intent from a Dicio Skill
+
+Once you know the intent structure, sending it from `generateOutput()` is straightforward. Here are the patterns used in the Dicio codebase, from simplest to most robust.
+
+#### Pattern 1: Simple Implicit Intent (like NavigationSkill)
+
+Use when any app can handle the action — you don't care which one.
+
+```kotlin
+override suspend fun generateOutput(ctx: SkillContext, inputData: MyData): SkillOutput {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=Vancouver"))
+    intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    ctx.android.startActivity(intent)
+    return MyOutput.Success("Navigating...")
+}
+```
+
+> **Critical:** Always set `FLAG_ACTIVITY_NEW_TASK`. The skill runs on a background thread without an Activity context, so Android requires this flag.
+
+#### Pattern 2: App-Specific Intent (like TelephoneSkill)
+
+Use when targeting a specific app or using a non-standard action.
+
+```kotlin
+fun sendTodoIntent(ctx: SkillContext, noteText: String) {
+    val intent = Intent().apply {
+        // App-specific action (found via manifest inspection)
+        action = "com.microsoft.todos.ADD_TASK"
+        putExtra("title", noteText)
+        putExtra("notes", "Created by Dicio voice assistant")
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+    ctx.android.startActivity(intent)
+}
+```
+
+#### Pattern 3: Targeted with Package Name
+
+If you know the exact package but the action is generic:
+
+```kotlin
+val intent = Intent(Intent.ACTION_INSERT).apply {
+    type = "vnd.android.cursor.dir/task"
+    `package` = "com.microsoft.todos"  // force this specific app
+    putExtra("title", noteText)
+    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+}
+ctx.android.startActivity(intent)
+```
+
+#### Pattern 4: Fallback Chain (most robust)
+
+Try the specific intent first, fall back to a generic one, and handle the case where nothing is installed:
+
+```kotlin
+fun sendTodoIntent(ctx: SkillContext, noteText: String): TodoResult {
+    // Try 1: Microsoft To Do specific intent
+    val specificIntent = Intent("com.microsoft.todos.ADD_TASK").apply {
+        putExtra("title", noteText)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+    if (specificIntent.resolveActivity(ctx.android.packageManager) != null) {
+        ctx.android.startActivity(specificIntent)
+        return TodoResult.SUCCESS
+    }
+
+    // Try 2: Generic task-creation intent (Todoist, TickTick, etc.)
+    val genericIntent = Intent(Intent.ACTION_INSERT).apply {
+        type = "vnd.android.cursor.dir/task"
+        putExtra("title", noteText)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+    if (genericIntent.resolveActivity(ctx.android.packageManager) != null) {
+        ctx.android.startActivity(genericIntent)
+        return TodoResult.SUCCESS
+    }
+
+    // Try 3: Share as text to any app
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, noteText)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+    if (shareIntent.resolveActivity(ctx.android.packageManager) != null) {
+        ctx.android.startActivity(
+            Intent.createChooser(shareIntent, "Add TODO via").apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        )
+        return TodoResult.SHARED
+    }
+
+    return TodoResult.NO_APP
+}
+```
+
+---
+
+### D.3 — Important Considerations
+
+#### Always Handle `ActivityNotFoundException`
+
+Even if `resolveActivity()` returns non-null, the launch can still fail (e.g. the app was uninstalled between the check and the launch). Always wrap in a try-catch:
+
+```kotlin
+try {
+    ctx.android.startActivity(intent)
+} catch (e: ActivityNotFoundException) {
+    return MyOutput.AppNotFound
+}
+```
+
+#### Android 11+ Package Visibility
+
+Starting with Android 11 (API 30), `queryIntentActivities()` and `resolveActivity()` return empty results unless you declare which packages or intents you query in your manifest.
+
+If your skill queries for specific packages or actions, add to `app/src/main/AndroidManifest.xml`:
+
+```xml
+<queries>
+    <!-- Query for a specific package -->
+    <package android:name="com.microsoft.todos" />
+
+    <!-- Or query for a specific intent action -->
+    <intent>
+        <action android:name="com.microsoft.todos.ADD_TASK" />
+    </intent>
+
+    <!-- Or query for generic intents by type -->
+    <intent>
+        <action android:name="android.intent.action.INSERT" />
+        <data android:mimeType="vnd.android.cursor.dir/task" />
+    </intent>
+</queries>
+```
+
+> **Note:** The existing **Open** skill works around this by using `queryIntentActivities` with `ACTION_MAIN` + `CATEGORY_LAUNCHER`, which is exempt from the visibility restrictions. Your custom intents will likely need the `<queries>` block.
+
+#### Intent Extras Vary by App
+
+Different apps expect different extras for the same conceptual action. For example, to create a task:
+
+| App | Action / Extras |
+|---|---|
+| **Microsoft To Do** | Action: `com.microsoft.todos.ADD_TASK`, Extra: `title` |
+| **Todoist** | Action: `ACTION_SEND`, Extra: `EXTRA_TEXT` (with special prefix syntax) |
+| **Google Tasks** | No public intent API (use `ACTION_VIEW` with a deep link) |
+| **TickTick** | Action: `ACTION_SEND`, Extra: `EXTRA_TEXT`, Type: `text/plain` |
+
+The safest approach is the **fallback chain** (Pattern 4 above).
+
+#### Don't Block the UI Thread
+
+`generateOutput()` already runs on `Dispatchers.Default` (a background thread). Calling `startActivity()` is safe from here — but if you need to do any setup that must run on the main thread (rare), use:
+
+```kotlin
+kotlinx.coroutines.withContext(Dispatchers.Main) {
+    ctx.android.startActivity(intent)
+}
+```
+
+---
+
+### D.4 — Full Example: "Send a WhatsApp Message" Skill
+
+Here's a condensed example of a skill that sends a WhatsApp message, demonstrating intent discovery → intent sending → error handling:
+
+```kotlin
+// In your Skill's generateOutput():
+override suspend fun generateOutput(ctx: SkillContext, inputData: Whatsapp): SkillOutput {
+    val message = when (inputData) {
+        is Whatsapp.Send -> inputData.message?.trim()
+    } ?: return WhatsappOutput.NoMessage
+
+    // WhatsApp documents this intent on their FAQ:
+    // https://faq.whatsapp.com/5913398998672934
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        `package` = "com.whatsapp" // target WhatsApp specifically
+        putExtra(Intent.EXTRA_TEXT, message)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+
+    return try {
+        ctx.android.startActivity(intent)
+        WhatsappOutput.Sent(message)
+    } catch (e: ActivityNotFoundException) {
+        WhatsappOutput.AppNotFound
+    }
+}
+```
+
+### D.5 — Quick Reference: Intent Discovery Cheat Sheet
+
+| Method | When to Use | Command / Tool |
+|---|---|---|
+| Official docs | Always start here | Google "[AppName] android intents" |
+| `adb shell pm dump` | App installed, no docs | `adb shell pm dump <pkg> \| grep -A20 intent-filter` |
+| `PackageManager` query | Runtime discovery | `packageManager.queryIntentActivities(intent, 0)` |
+| APK decompilation | No device, have APK | `apktool d app.apk` → read `AndroidManifest.xml` |
+| Manifest viewer app | Quick on-device browsing | Install "App Manager" from F-Droid |
+| Standard intents | Broad compatibility needed | [Android Common Intents docs](https://developer.android.com/guide/components/intents-common) |
